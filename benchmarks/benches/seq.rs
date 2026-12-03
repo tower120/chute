@@ -1,4 +1,4 @@
-use chute::LendingReader;
+use chute::LendingIterator;
 use criterion::{criterion_group, criterion_main, Criterion};
 
 mod common;
@@ -7,7 +7,7 @@ use common::*;
 pub fn chute_spmc() {
     let mut queue = chute::spmc::Queue::new();
     let mut reader = queue.reader();
-    
+
     for i in 0..COUNT {
         queue.push(message::new(i));
     }
@@ -21,7 +21,7 @@ pub fn chute_mpmc() {
     let queue = chute::mpmc::Queue::new();
     let mut writer = queue.writer();
     let mut reader = queue.reader();
-    
+
     for i in 0..COUNT {
         writer.push(message::new(i));
     }
@@ -33,26 +33,26 @@ pub fn chute_mpmc() {
 
 pub fn crossbeam_unbounded() {
     let (tx, rx) = crossbeam::channel::unbounded();
-    
+
     for i in 0..COUNT {
         tx.send(message::new(i)).unwrap();
     }
 
     for _ in 0..COUNT {
         rx.recv().unwrap();
-    }        
+    }
 }
 
 pub fn flume_unbounded() {
     let (tx, rx) = flume::unbounded();
-    
+
     for i in 0..COUNT {
         tx.send(message::new(i)).unwrap();
     }
 
     for _ in 0..COUNT {
         rx.recv().unwrap();
-    }        
+    }
 }
 
 

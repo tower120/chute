@@ -1,6 +1,6 @@
 //! Multicast multiple-producers, multiple-consumers
 
-use chute::LendingReader;
+use chute::LendingIterator;
 use arrayvec::ArrayVec;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ fn chute_spmc_mutex(reader_threads: usize, writer_threads: usize){
     let queue: Arc<spin::Mutex<chute::spmc::Queue<_>>> = Default::default();
 
     let mut joins: ArrayVec<_, 64> = Default::default();
-    
+
     // READ
     for _ in 0..reader_threads {
         let mut reader = queue.lock().reader();
@@ -27,7 +27,7 @@ fn chute_spmc_mutex(reader_threads: usize, writer_threads: usize){
             }
         }));
     }
-    
+
     // WRITE
     let writer_messages = COUNT/writer_threads;
     for _ in 0..writer_threads {
@@ -38,17 +38,17 @@ fn chute_spmc_mutex(reader_threads: usize, writer_threads: usize){
             }
         }));
     }
-    
+
     for join in joins{
         join.join().unwrap();
     }
-}  
+}
 
 fn chute_mpmc(reader_threads: usize, writer_threads: usize){
     let queue = chute::mpmc::Queue::new();
 
     let mut joins: ArrayVec<_, 64> = Default::default();
-    
+
     // READ
     for _ in 0..reader_threads {
         let mut reader = queue.reader();
@@ -63,7 +63,7 @@ fn chute_mpmc(reader_threads: usize, writer_threads: usize){
             }
         }));
     }
-    
+
     // WRITE
     let writer_messages = COUNT/writer_threads;
     for _ in 0..writer_threads {
@@ -74,17 +74,17 @@ fn chute_mpmc(reader_threads: usize, writer_threads: usize){
             }
         }));
     }
-    
+
     for join in joins{
         join.join().unwrap();
     }
-}  
+}
 
 fn tokio_broadcast(reader_threads: usize, writer_threads: usize){
     use tokio::sync::broadcast;
     let (tx, _) = broadcast::channel(COUNT);
-    
-    let mut joins: ArrayVec<_, 64> = Default::default();    
+
+    let mut joins: ArrayVec<_, 64> = Default::default();
 
     // READ
     for _ in 0..reader_threads {
@@ -95,7 +95,7 @@ fn tokio_broadcast(reader_threads: usize, writer_threads: usize){
             }
         }));
     }
-    
+
     // WRITE
     let writer_messages = COUNT/writer_threads;
     for _ in 0..writer_threads {
@@ -105,33 +105,33 @@ fn tokio_broadcast(reader_threads: usize, writer_threads: usize){
                 writer.send(message::new(i));
             }
         }));
-    }    
-    
+    }
+
     for join in joins{
         join.join().unwrap();
-    }    
+    }
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
     use criterion::BenchmarkId;
-    
+
     let mut group = c.benchmark_group("mpmc");
     for writer_threads in [1, 2, 4, 8] {
         for reader_threads in [1, 2, 4, 8] {
             let input = (reader_threads, writer_threads);
             let parameter_string = format!("w:{} r:{}", writer_threads, reader_threads);
-            
+
             group.bench_with_input(BenchmarkId::new("chute::spmc/mutex", parameter_string.clone()), &input
                , |b, (rt, wt)| b.iter(|| chute_spmc_mutex(*rt, *wt))
-            );            
-            
+            );
+
             group.bench_with_input(BenchmarkId::new("chute::mpmc", parameter_string.clone()), &input
                , |b, (rt, wt)| b.iter(|| chute_mpmc(*rt, *wt))
             );
-            
+
             group.bench_with_input(BenchmarkId::new("tokio::broadcast", parameter_string.clone()), &input
                , |b, (rt, wt)| b.iter(|| tokio_broadcast(*rt, *wt))
-            );   
+            );
         }
     }
     group.finish();

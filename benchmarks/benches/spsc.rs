@@ -1,4 +1,4 @@
-use chute::LendingReader;
+use chute::LendingIterator;
 use criterion::{criterion_group, criterion_main, Criterion};
 
 mod common;
@@ -7,7 +7,7 @@ use common::*;
 pub fn chute_spmc(){
     let mut queue = chute::spmc::Queue::new();
     let mut reader = queue.reader();
-    
+
     let wt = std::thread::spawn(move || {
         for i in 0..COUNT {
             queue.push(message::new(i));
@@ -25,7 +25,7 @@ pub fn chute_spmc(){
             }
         }
     });
-    
+
     wt.join().unwrap();
     rt.join().unwrap();
 }
@@ -34,7 +34,7 @@ pub fn chute_mpmc(){
     let queue = chute::mpmc::Queue::new();
     let mut writer = queue.writer();
     let mut reader = queue.reader();
-    
+
     let wt = std::thread::spawn(move || {
         for i in 0..COUNT {
             writer.push(message::new(i));
@@ -52,14 +52,14 @@ pub fn chute_mpmc(){
             }
         }
     });
-    
+
     wt.join().unwrap();
     rt.join().unwrap();
 }
 
 pub fn crossbeam_unbounded(){
     let (tx, rx) = crossbeam::channel::unbounded();
-    
+
     let wt = std::thread::spawn(move || {
         for i in 0..COUNT {
             tx.send(message::new(i));
@@ -71,14 +71,14 @@ pub fn crossbeam_unbounded(){
             rx.recv().unwrap();
         }
     });
-    
+
     wt.join().unwrap();
-    rt.join().unwrap();        
+    rt.join().unwrap();
 }
 
 pub fn flume_unbounded(){
     let (tx, rx) = flume::unbounded();
-    
+
     let wt = std::thread::spawn(move || {
         for i in 0..COUNT {
             tx.send(message::new(i));
@@ -90,9 +90,9 @@ pub fn flume_unbounded(){
             rx.recv().unwrap();
         }
     });
-    
+
     wt.join().unwrap();
-    rt.join().unwrap();        
+    rt.join().unwrap();
 }
 
 fn criterion_benchmark(c: &mut Criterion) {

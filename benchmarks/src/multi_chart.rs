@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use charming::{Chart, ImageRenderer};
 use charming::component::{Axis, Grid, Legend, Title};
-use charming::element::{AxisLabel, AxisType, Formatter, Label, LabelPosition};
+use charming::element::{AxisLabel, AxisType, Formatter, JsFunction, Label, LabelPosition};
 use charming::element::font_settings::{FontFamily, FontWeight};
 use charming::series::{Bar, Series};
 use crate::{CHART_BACKGROUND, CHART_THEME, CHART_WIDTH};
@@ -17,26 +17,26 @@ pub struct Visual {
         Visual{
             title: String::new(),
             label_pos: LabelPosition::InsideRight,
-            sub_chart_name: 
+            sub_chart_name:
         }
     }
 }*/
 
-pub type MultiChartData = Vec<(String, BTreeMap<usize, f64>)>; 
+pub type MultiChartData = Vec<(String, BTreeMap<usize, f64>)>;
 
 pub fn multi_chart(
-    all_estimates: &MultiChartData, 
+    all_estimates: &MultiChartData,
     fname: impl AsRef<Path>,
     visual: Visual,
 ) {
     let sub_chart_ids: Vec<usize> = all_estimates.first().unwrap().1
         .iter().map(|(id, _)| *id)
         .collect();
-    
+
     let unit = String::from("ms");
     let ns_to_unit = 1.0 / 1_000_000.0;
-    
-    let mut chart = 
+
+    let mut chart =
     Chart::new()
         .background_color(CHART_BACKGROUND)
         .title(
@@ -68,7 +68,7 @@ pub fn multi_chart(
                         .font_weight(FontWeight::Bolder)
                         .color("#666666")
                 )
-        )    
+        )
         .x_axis(
             Axis::new()
                 .type_(AxisType::Value)
@@ -78,10 +78,10 @@ pub fn multi_chart(
                     )
                 ))
         );
-    
+
     // Sub charts
     for sub_chart_id in sub_chart_ids {
-        let mut bar = 
+        let mut bar =
             Bar::new()
             .name(format!("{sub_chart_id} {:}", visual.sub_chart_name))
             .label(
@@ -91,11 +91,10 @@ pub fn multi_chart(
                 .font_weight(FontWeight::Bold)
                 .font_family(FontFamily::MonoSpace)
                 .position(visual.label_pos.clone())
-                .formatter(Formatter::Function(
-                    (
-                        "function (param) { return param.data.toFixed(2); }"
-                    ).into()
-                ))
+                .formatter(Formatter::Function(JsFunction::new_with_args(
+                    "param",
+                    "return param.data.toFixed(2);",
+                )))
             );
         let mut datas = Vec::new();
         for (_, estimates) in all_estimates {
@@ -105,9 +104,9 @@ pub fn multi_chart(
         bar = bar.data(datas);
         chart = chart.series(Series::Bar(bar));
     }
-    
+
     let height = all_estimates.len() as u32 * 80 + 100;
     let mut renderer = ImageRenderer::new(CHART_WIDTH, height).theme(CHART_THEME);
     renderer.save(&chart, fname.as_ref().with_extension("svg")).unwrap();
-    renderer.save_format(charming::ImageFormat::Png, &chart, fname.as_ref().with_extension("png")).unwrap();    
+    renderer.save_format(charming::ImageFormat::Png, &chart, fname.as_ref().with_extension("png")).unwrap();
 }
