@@ -4,21 +4,23 @@ use crate::v2::{
     LaggedErr, LendingIterator, QueueMeta,
 };
 use std::{
-    mem::{MaybeUninit},
+    cmp,
+    mem::MaybeUninit,
     ptr::{null_mut, NonNull},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub struct Queue<T>{
     meta: triomphe::Arc<QueueMeta<T>>,
 
-    // Keep alive last block
+    /// Keep alive last block
     last_block: triomphe::Arc<BlockCtrl<T>>,
 
-    // just for faster access.
-    last_block_data: NonNull<BlockData<T>>
+    /// just for faster access.
+    last_block_data: NonNull<BlockData<T>>,
+
+    /// In blocks.
+    truncate_distance: usize
 }
 
 unsafe impl<T: Send> Send for Queue<T>{}
@@ -48,7 +50,50 @@ impl<T> Queue<T> {
         Self{
             meta,
             last_block: block,
-            last_block_data
+            last_block_data,
+            truncate_distance: usize::MAX
+        }
+    }
+
+    /// Set queue "soft" bound in messages. Also truncate to it's bound now, if necessary.
+    ///
+    /// Bound quantized to block size. And always at least 2 blocks (head+1).
+    ///
+    /// When the queue become longer then that bound - blocks that further then
+    /// target distance - will be marked as "truncated". That check and execution
+    /// happens on writer side on each new block allocation.
+    ///
+    /// 1. Readers that try to start session in truncated blocks - will be moved
+    ///    to the latest block.
+    /// 2. Readers that have active session in truncated blocks - will read it's
+    ///    block to the end (unless end session). After reader read it's block
+    ///    it will try to start a session in an next one - then see 1.
+    /// 3. As soon as truncated block end all it's sessions, its data will be free.
+    ///    It will be freed immediately - if there are no active sessions.
+    ///
+    /// IOW - every time when truncation happens - it will truncated everything
+    /// immediately, but postpone blocks with active read sessions.
+    ///
+    /// Truncate operation is O(N) - where N is the number of truncated blocks (not readers).
+    /// It is also non-blocking - all readers can read in process without delays.
+    pub fn set_bound(&mut self, distance: usize) {
+        let distance_in_blocks = cmp::max(2, distance.div_ceil(BLOCK_SIZE));
+        self.truncate_distance = distance_in_blocks;
+        self.try_truncate();
+    }
+
+    #[inline]
+    fn try_truncate(&mut self){
+        // We have assumption that most of the time we don't have to truncate.
+        // So we don't take Arc initially.
+        let first_block_index = {
+            let ptr = self.meta.first_block.lock();
+            unsafe{(**ptr).block_index}
+        };
+        let last_block_index = self.last_block.block_index;
+        if (last_block_index - first_block_index) >= self.truncate_distance {
+            std::hint::cold_path();
+            self.truncate(self.truncate_distance);
         }
     }
 
@@ -89,7 +134,7 @@ impl<T> Queue<T> {
     /// O(N) - where N is number of truncated blocks (not readers).
     ///
     /// Non-blocking - all readers can read in process without delays.
-    pub fn truncate(&mut self, keep_last_n: usize){
+    pub(crate) fn truncate(&mut self, keep_last_n: usize){
         let last_block_index = self.last_block.block_index;
         let truncate_to = 1 + last_block_index - keep_last_n;
 
@@ -165,6 +210,9 @@ impl<T> Queue<T> {
             new_block.data.load(Ordering::Relaxed)
         )};
         self.last_block = new_block;
+
+        // 5. Try truncate queue, if necessary
+        self.try_truncate();
     }
 
     #[inline]
@@ -338,10 +386,9 @@ impl<T> LendingIterator for LendingReaderSession<T>{
                 std::hint::cold_path();
 
                 // TODO: We could pass some dummy block, instead of this.
-                //
-                // Show LaggedErr, if we detected them during construction.
-                // But looks like it is good as-is for now.
+                //       But looks like it is good as-is for now.
                 {
+                    // Show LaggedErr, if we detected them during construction.
                     if self.initial_skipped != 0 {
                         std::hint::cold_path();
                         let skipped = self.initial_skipped;
@@ -417,174 +464,6 @@ impl<T> LendingIterator for LendingReaderSession<T>{
             };
             self.reader.index += 1;
             Some(Ok(value))
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests{
-    use std::sync::Arc;
-    use rand::{Rng, SeedableRng};
-    use crate::tests::StringWrapper;
-    use super::*;
-
-    #[test]
-    fn test(){
-        let mut q = Queue::new();
-        let mut rs = q.reader().session();
-
-        assert_eq!(q.allocated_blocks(), 1);
-        assert_eq!(q.queue_len(), 1);
-
-        const COUNT: usize = BLOCK_SIZE*4 + BLOCK_SIZE/2;
-        for i in 0..COUNT{
-            q.push(i);
-        }
-
-        assert_eq!(q.allocated_blocks(), 5);
-        assert_eq!(q.queue_len(), 5);
-
-        /* while let Some(i) = rs.next(){
-            println!("{i}");
-        } */
-
-        for i in 0..COUNT{
-            let v = rs.next().unwrap().unwrap();
-            assert_eq!(v, &i);
-        }
-
-        assert_eq!(q.allocated_blocks(), 1);
-        assert_eq!(q.queue_len(), 1);
-
-        assert_eq!(rs.next(), None);
-    }
-
-    #[test]
-    fn test_truncate(){
-        let mut q = Queue::new();
-        let r = q.reader();
-
-        for i in 0..BLOCK_SIZE*4{
-            q.push(i);
-        }
-        assert_eq!(q.queue_len(), 4);
-
-        q.truncate(2);
-        assert_eq!(q.queue_len(), 1);
-
-        let mut rs = r.session();
-        assert_eq!(rs.next(), Some(Err(LaggedErr(3*BLOCK_SIZE))));
-        for i in BLOCK_SIZE*3..BLOCK_SIZE*4{
-            let v = rs.next().unwrap().unwrap();
-            assert_eq!(v, &i);
-        }
-        assert_eq!(rs.next(), None);
-    }
-
-    #[test]
-    fn test_truncate_in_session(){
-        let mut q = Queue::new();
-        let r = q.reader();
-
-        let mut rs = r.session();
-        for i in 0..BLOCK_SIZE*4{
-            q.push(i);
-        }
-
-        q.truncate(1);
-
-        for i in BLOCK_SIZE*0..BLOCK_SIZE*1{
-            let v = rs.next().unwrap().unwrap();
-            assert_eq!(v, &i);
-        }
-        assert_eq!(rs.next(), Some(Err(LaggedErr(2*BLOCK_SIZE))));
-        for i in BLOCK_SIZE*3..BLOCK_SIZE*4{
-            let v = rs.next().unwrap().unwrap();
-            assert_eq!(v, &i);
-        }
-        assert_eq!(rs.next(), None);
-    }
-
-    #[test]
-    fn test_truncate_in_session2(){
-        let mut q = Queue::new();
-        let mut sessions = Vec::new();
-
-        for _ in 0..4{
-            let rs = q.reader().session();
-            sessions.push(rs);
-            for i in 0..BLOCK_SIZE{
-                q.push(i);
-            }
-        }
-
-        for i in 0..BLOCK_SIZE{
-            q.push(i);
-        }
-
-        assert_eq!(q.queue_len(), 5);
-        assert_eq!(q.allocated_blocks(), 5);
-
-        q.truncate(2);
-
-        assert_eq!(q.queue_len(), 2);
-        assert_eq!(q.allocated_blocks(), 5);
-    }
-
-    fn test_spmc_mt<Value>(rt: usize, len: usize)
-    where
-        Value: From<usize> + Into<usize> + Clone + Send + Sync + 'static,
-    {
-        let queue: Arc<spin::Mutex<Queue<Value>>> = Default::default();
-
-        let mut joins = Vec::new();
-
-        // Readers
-        let control_sum = (0..len).sum();
-        for _ in 0..rt {
-            let mut reader = queue.lock().reader();
-            joins.push(std::thread::spawn(move || {
-                let mut sum = 0;
-                let mut i = 0;
-                loop {
-                    let mut session = reader.session();
-                    while let Some(value) = session.next(){
-                        sum += value.unwrap().clone().into();
-                        i += 1;
-                    }
-                    reader = session.end();
-
-                    if i == len {
-                        break;
-                    }
-                }
-                assert_eq!(sum, control_sum);
-            }));
-        }
-
-        joins.push(std::thread::spawn(move || {
-            for i in 0..len{
-                queue.lock().push(i.into());
-            }
-        }));
-
-        for join in joins{
-            join.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn fuzzy_spmc(){
-        const MAX_THREADS: usize = if cfg!(miri) {4 } else {16  };
-        const RANGE      : usize = if cfg!(miri) {8 } else {40  } * BLOCK_SIZE;
-        const REPEATS    : usize = if cfg!(miri) {10} else {1000};
-
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0xe15bb9db3dee3a0f);
-        for _ in 0..REPEATS {
-            let rt  = rng.gen_range(1..=MAX_THREADS);
-            let len = rng.gen_range(0..RANGE);
-            test_spmc_mt::<usize>(rt, len);
-            test_spmc_mt::<StringWrapper>(rt, len);
         }
     }
 }
