@@ -254,13 +254,17 @@ fn try_start_session<T>(block_ctrl: &triomphe::Arc<BlockCtrl<T>>, meta: &QueueMe
 impl<T> LendingReader<T>{
     #[inline]
     pub fn session(mut self) -> LendingReaderSession<T>{
-        let mut skipped_blocks = 0;
+        let mut skipped = 0;
         if let Err(last_block) = try_start_session(&self.block_ctrl, &self.meta){
             std::hint::cold_path();
+            skipped = {
+                let full_blocks_skipped = last_block.block_index - (self.block_ctrl.block_index+1);
+                // We can skip only full-len blocks, otherwise there would be no blocks ahead.
+                (full_blocks_skipped * BLOCK_SIZE) + (BLOCK_SIZE - self.index)
+            };
+
             self.index = BLOCK_SIZE;
             self.len = BLOCK_SIZE;
-
-            skipped_blocks = last_block.block_index - self.block_ctrl.block_index;
             self.block_ctrl = last_block;
 
             /* {
@@ -302,7 +306,7 @@ impl<T> LendingReader<T>{
         LendingReaderSession{
             reader: self,
             block_data,
-            initial_skipped_blocks: skipped_blocks
+            initial_skipped: skipped,
         }
     }
 }
@@ -310,7 +314,7 @@ impl<T> LendingReader<T>{
 pub struct LendingReaderSession<T>{
     reader: LendingReader<T>,
     block_data: NonNull<BlockData<T>>,
-    initial_skipped_blocks: usize,
+    initial_skipped: usize,
 }
 
 unsafe impl<T: Sync> Send for LendingReaderSession<T>{}
@@ -338,10 +342,10 @@ impl<T> LendingIterator for LendingReaderSession<T>{
                 // Show LaggedErr, if we detected them during construction.
                 // But looks like it is good as-is for now.
                 {
-                    if self.initial_skipped_blocks != 0 {
+                    if self.initial_skipped != 0 {
                         std::hint::cold_path();
-                        let skipped = self.initial_skipped_blocks as usize * BLOCK_SIZE;
-                        self.initial_skipped_blocks = 0;
+                        let skipped = self.initial_skipped;
+                        self.initial_skipped = 0;
 
                         self.reader.index = 0;
                         self.reader.len =
@@ -420,8 +424,7 @@ impl<T> LendingIterator for LendingReaderSession<T>{
 #[cfg(test)]
 mod tests{
     use std::sync::Arc;
-
-use rand::{Rng, SeedableRng};
+    use rand::{Rng, SeedableRng};
     use crate::tests::StringWrapper;
     use super::*;
 
