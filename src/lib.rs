@@ -75,3 +75,5 @@ pub use lending_iterator::*;
 
 #[cfg(test)]
 mod tests;
+
+pub mod v2;
