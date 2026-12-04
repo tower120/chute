@@ -53,7 +53,7 @@ fn chute_spmc_v2(reader_threads: usize){
         joins.push(std::thread::spawn(move || {
             let mut recieved = 0;
             loop{
-                let mut session = reader.session();
+                let mut session = reader.into_session();
                 while let Some(msg) = session.next(){
                     recieved+=1;
                 }

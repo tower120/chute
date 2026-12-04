@@ -1,6 +1,43 @@
-use std::sync::atomic::AtomicUsize;
-
-use crate::v2::block::BlockCtrl;
+//! # Lagged readers and queue truncate
+//!
+//! Lagged (or even worse - dead) readers can cause Out-Of-Memory condition.
+//! To prevent this, you may set max queue length with [`set_bound()`].
+//! This will start marking all out-of-bounds blocks as "retired".
+//! Readers in "retired" blocks will be routed to the latest block.
+//! For readers in active session - this will be postponed until the end of session.
+//! Blocks without active sessions are freed.
+//!
+//! # Read session
+//!
+//! In order to actually read messages from reader - you need to start session.
+//! Started session prevents data (messages) from currently read block from
+//! being destructed. During read - session started/ended at the end of each block.
+//! Starting/ending session costs CAS (one for start, one for end).
+//! Recommended following pattern:
+//!
+//! ```
+//! let mut queue  = Queue::new();
+//! let mut reader = queue.reader();
+//!
+//! // Somewhere later in a code, in another thread:
+//! {
+//!     let mut session = reader.session();
+//!     while let Some(msg) = session.next(){
+//!         // do something with msg
+//!     }
+//! }
+//! ```
+//!
+//! If you sure that you read periodically at least something, you can store
+//! session, instead of reader directly:
+//! ```
+//! let mut reader_session = queue.reader().into_session();
+//! ```
+//! This way reader's block, during truncate, will stay alive a little longer,
+//! until reader finish it.
+//!
+//! If you open session - and will never read again - reader's block will stay alive
+//! forever. But only that block.
 
 mod block;
 mod unique_ptr;
@@ -9,6 +46,9 @@ mod lending_iterator;
 pub use lending_iterator::*;
 
 pub mod spmc;
+
+use std::sync::atomic::AtomicUsize;
+use crate::v2::block::BlockCtrl;
 
 #[derive(Default)]
 pub(crate) struct QueueMeta<T>{

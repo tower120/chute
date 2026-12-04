@@ -1,6 +1,7 @@
 use crate::v2::{
     arc_from_weak_ptr, arc_into_weak_ptr,
     block::{BlockCtrl, BlockData, BLOCK_SIZE},
+    spmc::{LendingReaderSession, LendingReaderSessionGuard},
     LaggedErr, LendingIterator, QueueMeta,
 };
 use std::{
@@ -88,7 +89,7 @@ impl<T> Queue<T> {
         // So we don't take Arc initially.
         let first_block_index = {
             let ptr = self.meta.first_block.lock();
-            unsafe{(**ptr).block_index}
+                    unsafe{(**ptr).block_index}
         };
         let last_block_index = self.last_block.block_index;
         if (last_block_index - first_block_index) >= self.truncate_distance {
@@ -268,7 +269,7 @@ unsafe impl<T: Sync> Sync for LendingReader<T>{}
 /// * Err(last_block_arc) - last_block_arc WITH started session on it,
 /// if provided `block_ctrl` was retired.
 #[inline]
-fn try_start_session<T>(block_ctrl: &triomphe::Arc<BlockCtrl<T>>, meta: &QueueMeta<T>)
+pub(crate) fn try_start_session<T>(block_ctrl: &triomphe::Arc<BlockCtrl<T>>, meta: &QueueMeta<T>)
     -> Result<(), triomphe::Arc<BlockCtrl<T>>>
 {
     let retired_block = !block_ctrl.start_session();
@@ -301,169 +302,12 @@ fn try_start_session<T>(block_ctrl: &triomphe::Arc<BlockCtrl<T>>, meta: &QueueMe
 
 impl<T> LendingReader<T>{
     #[inline]
-    pub fn session(mut self) -> LendingReaderSession<T>{
-        let mut skipped = 0;
-        if let Err(last_block) = try_start_session(&self.block_ctrl, &self.meta){
-            std::hint::cold_path();
-            skipped = {
-                let full_blocks_skipped = last_block.block_index - (self.block_ctrl.block_index+1);
-                // We can skip only full-len blocks, otherwise there would be no blocks ahead.
-                (full_blocks_skipped * BLOCK_SIZE) + (BLOCK_SIZE - self.index)
-            };
-
-            self.index = BLOCK_SIZE;
-            self.len = BLOCK_SIZE;
-            self.block_ctrl = last_block;
-
-            /* {
-                let mut dummy_block = BlockCtrl::new(
-                    self.block_ctrl.block_index,    // No matter what exactly
-                    self.meta.clone()
-                );
-                let mut dummy_block = triomphe::Arc::new(dummy_block);
-
-                let mut dummy_block_next = BlockCtrl::new_dummy(
-                    self.block_ctrl.block_index+1,
-                    self.meta.clone()
-                );
-                let mut dummy_block_next = triomphe::Arc::new(dummy_block_next);
-                dummy_block_next.start_session();
-                dummy_block_next.retire();
-
-                dummy_block.next.store(
-                    triomphe::Arc::into_raw(dummy_block_next).cast_mut(),
-                    // dummy_block_next.as_ptr().cast_mut(),
-                    // arc_into_weak_ptr(dummy_block_next.clone()),
-                    Ordering::Relaxed
-                );
-
-                // dummy_block.start_session();
-                dummy_block.start_session();
-
-                // inc_counter(&dummy_block);
-                // inc_counter(&dummy_block_next);
-
-                self.block_ctrl = dummy_block;
-            } */
-        }
-
-        let block_data = unsafe{
-            NonNull::new_unchecked(self.block_ctrl.data.load(Ordering::Relaxed))
-        };
-
-        LendingReaderSession{
-            reader: self,
-            block_data,
-            initial_skipped: skipped,
-        }
+    pub fn into_session(self) -> LendingReaderSession<T>{
+        LendingReaderSession::new(self)
     }
-}
-
-pub struct LendingReaderSession<T>{
-    reader: LendingReader<T>,
-    block_data: NonNull<BlockData<T>>,
-    initial_skipped: usize,
-}
-
-unsafe impl<T: Sync> Send for LendingReaderSession<T>{}
-unsafe impl<T: Sync> Sync for LendingReaderSession<T>{}
-
-impl<T> LendingReaderSession<T>{
-    /// End session
-    #[inline]
-    pub fn end(self) -> LendingReader<T>{
-        self.reader
-    }
-}
-
-impl<T> LendingIterator for LendingReaderSession<T>{
-    type Item = T;
 
     #[inline]
-    fn next(&mut self) -> Option<Result<&Self::Item, LaggedErr>> {
-        if self.reader.index == self.reader.len {
-            if self.reader.len == BLOCK_SIZE {
-                std::hint::cold_path();
-
-                // TODO: We could pass some dummy block, instead of this.
-                //       But looks like it is good as-is for now.
-                {
-                    // Show LaggedErr, if we detected them during construction.
-                    if self.initial_skipped != 0 {
-                        std::hint::cold_path();
-                        let skipped = self.initial_skipped;
-                        self.initial_skipped = 0;
-
-                        self.reader.index = 0;
-                        self.reader.len =
-                            unsafe{ self.block_data.as_ref() }
-                            .len.load(Ordering::Acquire);
-
-                        return Some(Err(LaggedErr(skipped)));
-                    }
-                }
-
-                // fetch next block, release current
-                if let Some(mut next_block) = self.reader.block_ctrl.next_block(Ordering::Acquire){
-                    // Try start session in a next_block
-                    let mut skipped_blocks = 0;
-                    if let Err(last_block) = try_start_session(&next_block, &self.reader.meta){
-                        next_block = last_block;
-                        skipped_blocks = next_block.block_index - (self.reader.block_ctrl.block_index+1);
-                    }
-
-                    // We can now release read session in current block.
-                    self.reader.block_ctrl.end_session();
-
-                    self.reader.block_ctrl = next_block;
-                    self.block_data = unsafe{
-                        NonNull::new_unchecked(self.reader.block_ctrl.data.load(
-                            Ordering::Relaxed
-                        ))
-                    };
-                    self.reader.index = 0;
-                    self.reader.len =
-                        unsafe{ self.block_data.as_ref() }
-                        .len.load(Ordering::Acquire);
-
-                    if skipped_blocks != 0{
-                        std::hint::cold_path();
-                        return Some(Err(LaggedErr(skipped_blocks as usize * BLOCK_SIZE)));
-                    }
-
-                    // TODO: We CAN disallow empty blocks.
-                    //       Queue::insert_block should construct block WITH 1 value.
-                    if self.reader.len == 0 {
-                        std::hint::cold_path();
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
-            } else {
-                // Reread len.
-                // This is synchronization point. `mem` data should be in
-                // current thread visibility, after `len` atomic load.
-                // In analogue with spin-lock.
-                let block_len =
-                    unsafe{ self.block_data.as_ref() }
-                    .len.load(Ordering::Acquire);
-                if self.reader.len == block_len {
-                    // nothing changed.
-                    return None;
-                }
-                self.reader.len = block_len;
-            }
-        }
-
-        {
-            let value = unsafe{
-                &*self.block_data.as_ref()
-                .mem().add(self.reader.index)
-                .cast::<T>()
-            };
-            self.reader.index += 1;
-            Some(Ok(value))
-        }
+    pub fn session(&mut self) -> LendingReaderSessionGuard<'_, T>{
+        LendingReaderSession::new(self)
     }
 }

@@ -5,7 +5,7 @@ use crate::{tests::StringWrapper, v2::{LaggedErr, LendingIterator, block::BLOCK_
 #[test]
 fn test(){
     let mut q = Queue::new();
-    let mut rs = q.reader().session();
+    let mut rs = q.reader().into_session();
 
     assert_eq!(q.allocated_blocks(), 1);
     assert_eq!(q.queue_len(), 1);
@@ -41,7 +41,7 @@ fn bound_test(){
     q.set_bound(2*BLOCK_SIZE);
 
     for _ in 0..4{
-        let rs = q.reader().session();
+        let rs = q.reader().into_session();
         sessions.push(rs);
         for i in 0..BLOCK_SIZE{
             q.push(i);
@@ -67,7 +67,7 @@ fn test_truncate(){
     q.truncate(2);
     assert_eq!(q.queue_len(), 1);
 
-    let mut rs = r.session();
+    let mut rs = r.into_session();
     assert_eq!(rs.next(), Some(Err(LaggedErr(3*BLOCK_SIZE))));
     for i in BLOCK_SIZE*3..BLOCK_SIZE*4{
         let v = rs.next().unwrap().unwrap();
@@ -81,7 +81,7 @@ fn test_truncate_in_session(){
     let mut q = Queue::new();
     let r = q.reader();
 
-    let mut rs = r.session();
+    let mut rs = r.into_session();
     for i in 0..BLOCK_SIZE*4{
         q.push(i);
     }
@@ -106,7 +106,7 @@ fn test_truncate_in_session2(){
     let mut sessions = Vec::new();
 
     for _ in 0..4{
-        let rs = q.reader().session();
+        let rs = q.reader().into_session();
         sessions.push(rs);
         for i in 0..BLOCK_SIZE{
             q.push(i);
@@ -142,7 +142,7 @@ where
             let mut sum = 0;
             let mut i = 0;
             loop {
-                let mut session = reader.session();
+                let mut session = reader.into_session();
                 while let Some(value) = session.next(){
                     sum += value.unwrap().clone().into();
                     i += 1;
