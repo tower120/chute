@@ -39,6 +39,7 @@
 //! If you open session - and will never read again - reader's block will stay alive
 //! forever. But only that block.
 
+mod arc;
 mod block;
 mod unique_ptr;
 
