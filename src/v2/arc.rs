@@ -132,5 +132,8 @@ mod tests{
 
         let s0 = Arc::new(S{str: String::from("STRING")});
         let s1 = s0.clone();
+
+        drop(s0);
+        drop(s1);
     }
 }

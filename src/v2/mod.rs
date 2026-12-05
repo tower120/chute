@@ -41,7 +41,7 @@
 
 mod arc;
 mod block;
-mod unique_ptr;
+// mod unique_ptr;
 
 mod lending_iterator;
 pub use lending_iterator::*;

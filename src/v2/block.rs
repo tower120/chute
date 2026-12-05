@@ -3,7 +3,7 @@ use crate::{
     v2::{
         arc::{Arc, DroppableArc},
         arc_from_weak_ptr,
-        unique_ptr::UniquePtr,
+        // unique_ptr::UniquePtr,
         QueueMeta,
     },
 };
@@ -94,8 +94,7 @@ impl<T> BlockCtrl<T>{
     pub fn new(block_index: usize, queue_meta: Arc<QueueMeta<T>>)
         -> /* UniquePtr<BlockCtrl<T>> */ Arc<Self>
     {
-        // TODO: use Box instead of UniquePtr?
-        let mut data = UniquePtr::new_uninit();
+        let mut data = Box::new_uninit();
         unsafe{
             let ptr: *mut BlockData<T> = data.as_mut_ptr();
             (&raw mut (*ptr).len).write(CacheLineAlign::new(AtomicUsize::new(0)));
@@ -108,7 +107,7 @@ impl<T> BlockCtrl<T>{
         Arc::new(BlockCtrl{
             block_index,
             data: AtomicPtr::new(
-                UniquePtr::into_raw(unsafe{data.assume_init()})
+                Box::into_raw(unsafe{data.assume_init()})
             ),
             queue_meta,
             next: AtomicPtr::new(null_mut()),
@@ -146,7 +145,7 @@ impl<T> BlockCtrl<T>{
         let ptr = self.data.swap(ptr::null_mut(), Ordering::AcqRel);
         if !ptr.is_null() {
             self.queue_meta.allocated_blocks.fetch_sub(1, Ordering::Relaxed);
-            unsafe{ drop(UniquePtr::from_raw(ptr)) };
+            unsafe{ drop(Box::from_raw(ptr)) };
         }
     }
 
