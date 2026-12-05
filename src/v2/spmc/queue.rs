@@ -1,8 +1,9 @@
 use crate::v2::{
+    arc::Arc,
     arc_from_weak_ptr, arc_into_weak_ptr,
     block::{BlockCtrl, BlockData, BLOCK_SIZE},
     spmc::{LendingReaderSession, LendingReaderSessionGuard},
-    LaggedErr, LendingIterator, QueueMeta,
+    QueueMeta,
 };
 use std::{
     cmp,
@@ -12,10 +13,10 @@ use std::{
 };
 
 pub struct Queue<T>{
-    meta: triomphe::Arc<QueueMeta<T>>,
+    meta: Arc<QueueMeta<T>>,
 
     /// Keep alive last block
-    last_block: triomphe::Arc<BlockCtrl<T>>,
+    last_block: Arc<BlockCtrl<T>>,
 
     /// just for faster access.
     last_block_data: NonNull<BlockData<T>>,
@@ -35,14 +36,14 @@ impl<T> Default for Queue<T>{
 
 impl<T> Queue<T> {
     pub fn new() -> Self {
-        let meta = triomphe::Arc::new(QueueMeta {
+        let meta = Arc::new(QueueMeta {
             last_block: spin::RwLock::new(null_mut()),
             first_block: spin::Mutex::new(null_mut()),
             allocated_blocks: AtomicUsize::new(0),
         });
-        let block = triomphe::Arc::new(BlockCtrl::new(0, meta.clone()));
-        *meta.first_block.lock() = block.as_ptr().cast_mut();
-        *meta.last_block.write() = block.as_ptr().cast_mut();
+        let block = BlockCtrl::new(0, meta.clone());
+        *meta.first_block.lock() = Arc::as_non_null(&block).as_ptr();
+        *meta.last_block.write() = Arc::as_non_null(&block).as_ptr();
 
         let last_block_data = unsafe{NonNull::new_unchecked(
             block.data.load(Ordering::Relaxed)
@@ -165,7 +166,7 @@ impl<T> Queue<T> {
         // Tail may be not moved automatically right now - if there are active sessions in blocks.
         // But we want (and can) to move tail immediately.
         {
-            if !block.is_unique(){
+            if !Arc::is_unique(&block){
                 let mut first_block_lock = self.meta.first_block.lock();
 
                 debug_assert!(
@@ -192,19 +193,17 @@ impl<T> Queue<T> {
         let new_block_index = self.last_block.block_index + 1;
 
         // 1. Make new block
-        let new_block = triomphe::Arc::new(
-            BlockCtrl::new(new_block_index, self.meta.clone())
-        );
+        let new_block = BlockCtrl::new(new_block_index, self.meta.clone());
 
         // 2. Connect new block with old
         self.last_block.next.store(
             // Store clone of new_block Arc
-            triomphe::Arc::into_raw(new_block.clone()).cast_mut(),
+            Arc::into_raw(new_block.clone()).as_ptr(),
             Ordering::Release
         );
 
         // 3. Update meta
-        *self.meta.last_block.write() = new_block.as_ptr().cast_mut();
+        *self.meta.last_block.write() = Arc::as_non_null(&new_block).as_ptr();
 
         // 4. Set new block
         self.last_block_data = unsafe{NonNull::new_unchecked(
@@ -251,8 +250,8 @@ impl<T> Queue<T> {
 }
 
 pub struct LendingReader<T>{
-    pub(crate) block_ctrl: triomphe::Arc<BlockCtrl<T>>,
-    pub(crate) meta: triomphe::Arc<QueueMeta<T>>,
+    pub(crate) block_ctrl: Arc<BlockCtrl<T>>,
+    pub(crate) meta : Arc<QueueMeta<T>>,
     pub(crate) index: usize,
     pub(crate) len  : usize,
 }
@@ -269,8 +268,8 @@ unsafe impl<T: Sync> Sync for LendingReader<T>{}
 /// * Err(last_block_arc) - last_block_arc WITH started session on it,
 /// if provided `block_ctrl` was retired.
 #[inline]
-pub(crate) fn try_start_session<T>(block_ctrl: &triomphe::Arc<BlockCtrl<T>>, meta: &QueueMeta<T>)
-    -> Result<(), triomphe::Arc<BlockCtrl<T>>>
+pub(crate) fn try_start_session<T>(block_ctrl: &Arc<BlockCtrl<T>>, meta: &QueueMeta<T>)
+    -> Result<(), Arc<BlockCtrl<T>>>
 {
     let retired_block = !block_ctrl.start_session();
     if retired_block{

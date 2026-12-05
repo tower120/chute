@@ -1,5 +1,6 @@
 use std::{
     mem::{self, ManuallyDrop},
+    ops::Deref,
     ptr::NonNull,
     sync::atomic::{self, AtomicUsize, Ordering},
 };
@@ -11,6 +12,9 @@ struct ArcInner<T: Sized>{
     counter: AtomicUsize
 }
 
+/// Arc with strong only counter, Size only.
+///
+/// Have pre-drop callback. Because of this NEVER return internal object by value.
 pub struct Arc<T: DroppableArc>{
     ptr: NonNull<ArcInner<T>>,
 }
@@ -42,16 +46,57 @@ impl<T: DroppableArc> Arc<T>{
     }
 
     #[inline]
-    pub fn as_non_null(&self) -> NonNull<T>{
-        self.ptr.cast()
+    pub fn as_non_null(this: &Self) -> NonNull<T>{
+        this.ptr.cast()
+    }
+
+    #[inline]
+    pub fn is_unique(this: &Self) -> bool {
+        let inner: &ArcInner<T> = unsafe{ this.ptr.as_ref() };
+        inner.counter.load(Ordering::Acquire) == 1
+    }
+
+    #[inline]
+    pub unsafe fn inc_counter(this: NonNull<T>) {
+        let inner: &ArcInner<T> = this.cast().as_ref();
+        inner.counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub unsafe fn dec_counter(this: NonNull<T>) {
+        let inner: &ArcInner<T> = this.cast().as_ref();
+
+        // let this = unsafe{ self.ptr.as_ref() };
+        let prev = inner.counter.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+             // See Arc::drop implementation, for this fence rationale.
+            atomic::fence(Ordering::Acquire);
+
+            // Call callback first
+            DroppableArc::before_drop(this);
+
+            // Actually drop
+            unsafe{
+                let ptr: *mut ArcInner<T> = this.as_ptr().cast();
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+impl<T: DroppableArc> Deref for Arc<T>{
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        unsafe{ &self.ptr.as_ref().value }
     }
 }
 
 impl<T: DroppableArc> Clone for Arc<T>{
     #[inline]
     fn clone(&self) -> Self {
-        let this = unsafe{ self.ptr.as_ref() };
-        this.counter.fetch_add(1, Ordering::Relaxed);
+        unsafe{ Self::inc_counter(Self::as_non_null(self)); }
         Self { ptr: self.ptr }
     }
 }
@@ -59,28 +104,13 @@ impl<T: DroppableArc> Clone for Arc<T>{
 impl<T: DroppableArc> Drop for Arc<T>{
     #[inline]
     fn drop(&mut self) {
-        let this = unsafe{ self.ptr.as_ref() };
-        let prev = this.counter.fetch_sub(1, Ordering::Release);
-        if prev == 1 {
-             // See Arc::drop implementation, for this fence rationale.
-            atomic::fence(Ordering::Acquire);
-
-            // Call callback first
-            let ptr = self.ptr;
-            let ptr: NonNull<T> = ptr.cast();
-            DroppableArc::on_drop(ptr);
-
-            // Actually drop
-            unsafe{
-                let ptr: *mut ArcInner<T> = ptr.as_ptr().cast();
-                drop(Box::from_raw(ptr));
-            }
-        }
+        unsafe{ Self::dec_counter(Self::as_non_null(self)); }
     }
 }
 
 pub trait DroppableArc{
-    fn on_drop(ptr: NonNull<Self>);
+    /// Called right before drop.
+    fn before_drop(_ptr: NonNull<Self>){}
 }
 
 #[cfg(test)]
@@ -94,7 +124,7 @@ mod tests{
         }
 
         impl DroppableArc for S{
-            fn on_drop(ptr: NonNull<Self>) {
+            fn before_drop(ptr: NonNull<Self>) {
                 let this = unsafe{ptr.as_ref()};
                 println!("Dropping {:}", &this.str);
             }

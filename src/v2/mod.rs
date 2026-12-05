@@ -48,8 +48,8 @@ pub use lending_iterator::*;
 
 pub mod spmc;
 
-use std::sync::atomic::AtomicUsize;
-use crate::v2::block::BlockCtrl;
+use std::{ptr::NonNull, sync::atomic::AtomicUsize};
+use crate::v2::{arc::{Arc, DroppableArc}, block::BlockCtrl};
 
 #[derive(Default)]
 pub(crate) struct QueueMeta<T>{
@@ -61,6 +61,7 @@ pub(crate) struct QueueMeta<T>{
     /// For diagnostic purposes. All accesses are Relaxed.
     pub allocated_blocks: AtomicUsize,
 }
+impl<T> DroppableArc for QueueMeta<T>{}
 
 impl<T> QueueMeta<T>{
     /* #[inline]
@@ -81,22 +82,20 @@ impl<T> QueueMeta<T>{
     } */
 }
 
-#[inline]
-pub(crate) fn inc_counter<T>(arc: &triomphe::Arc<T>) {
-    core::mem::forget(triomphe::Arc::clone(arc));
-}
-
 /// "Weak ptr" - means Arc stored in ptr - does not have it's strong counter +1.
 #[inline]
-pub(crate) unsafe fn arc_from_weak_ptr<T>(ptr: *mut T) -> triomphe::Arc<T> {
-    let arc = unsafe{ triomphe::Arc::from_raw(ptr) };
-    inc_counter(&arc);
-    arc
+pub(crate) unsafe fn arc_from_weak_ptr<T: DroppableArc>(ptr: *mut T) -> Arc<T> {
+    let ptr = NonNull::new_unchecked(ptr);
+    unsafe{
+        Arc::inc_counter(ptr);
+        Arc::from_raw(ptr)
+    }
 }
 
 /// Consumes Arc, decreasing it's strong counter - and returns pointer.
 #[inline]
-pub(crate) fn arc_into_weak_ptr<T>(arc: triomphe::Arc<T>) -> *mut T{
-    debug_assert!(!arc.is_unique());
-    arc.as_ptr().cast_mut()
+pub(crate) fn arc_into_weak_ptr<T: DroppableArc>(arc: Arc<T>) -> *mut T{
+    debug_assert!(!Arc::is_unique(&arc));
+    Arc::as_non_null(&arc).as_ptr()
+    // arc.as_non_null().as_ptr().cast_mut()
 }

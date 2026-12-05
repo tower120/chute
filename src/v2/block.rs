@@ -1,9 +1,18 @@
 use crate::{
     block::CacheLineAlign,
-    v2::{arc_from_weak_ptr, unique_ptr::UniquePtr, QueueMeta},
+    v2::{
+        arc::{Arc, DroppableArc},
+        arc_from_weak_ptr,
+        unique_ptr::UniquePtr,
+        QueueMeta,
+    },
 };
 use std::{
-    cell::UnsafeCell, cmp, mem::{self, ManuallyDrop, MaybeUninit}, ptr::{self, NonNull, null, null_mut}, sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    cell::UnsafeCell,
+    cmp,
+    mem::{self, MaybeUninit},
+    ptr::{self, null_mut, NonNull},
+    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub(crate) const BLOCK_SIZE: usize = if cfg!(miri) { 128 } else { 4096 };
@@ -66,7 +75,7 @@ pub struct BlockCtrl<T>{
 
     // Need to keep track of `first_block`.
     // Costs almost nothing, and RAII-way simplify things.
-    queue_meta: triomphe::Arc<QueueMeta<T>>,
+    queue_meta: Arc<QueueMeta<T>>,
 
     /// This is Option<triomphe::Arc> actually.
     ///
@@ -80,10 +89,12 @@ pub struct BlockCtrl<T>{
 }
 
 impl<T> BlockCtrl<T>{
+    // Return Arc, because of drop logic inside before_drop()
     #[must_use]
-    pub fn new(block_index: usize, queue_meta: triomphe::Arc<QueueMeta<T>>)
-        -> /* UniquePtr<BlockCtrl<T>> */ Self
+    pub fn new(block_index: usize, queue_meta: Arc<QueueMeta<T>>)
+        -> /* UniquePtr<BlockCtrl<T>> */ Arc<Self>
     {
+        // TODO: use Box instead of UniquePtr?
         let mut data = UniquePtr::new_uninit();
         unsafe{
             let ptr: *mut BlockData<T> = data.as_mut_ptr();
@@ -94,7 +105,7 @@ impl<T> BlockCtrl<T>{
 
         queue_meta.allocated_blocks.fetch_add(1, Ordering::Relaxed);
 
-        BlockCtrl{
+        Arc::new(BlockCtrl{
             block_index,
             data: AtomicPtr::new(
                 UniquePtr::into_raw(unsafe{data.assume_init()})
@@ -102,7 +113,7 @@ impl<T> BlockCtrl<T>{
             queue_meta,
             next: AtomicPtr::new(null_mut()),
             sessions_in_flight: AtomicUsize::new(0),
-        }
+        })
     }
 
 /*     /// Without data.
@@ -120,7 +131,7 @@ impl<T> BlockCtrl<T>{
     } */
 
     #[inline]
-    pub fn next_block(&self, ordering: Ordering) -> Option<triomphe::Arc<BlockCtrl<T>>>{
+    pub fn next_block(&self, ordering: Ordering) -> Option<Arc<BlockCtrl<T>>>{
         let ptr = self.next.load(ordering);
         if ptr.is_null(){
             return None;
@@ -154,17 +165,8 @@ impl<T> BlockCtrl<T>{
         if let Some(next) = NonNull::new(next) {
             // Tail can be already ahead (moved by retire)
 
-            // first_block may point to self.
-            // This function can be called from drop(&mut self).
-            // We can't read anything from address pointed by first_block,
-            // if that's self, because we already hold `self` as &mut.
-            let first_block_index = if std::ptr::eq(*first_block, self) {
-                self.block_index
-            } else {
-                unsafe{(**first_block).block_index}
-            };
-
-            let next_block_index = unsafe{next.as_ref().block_index};
+            let first_block_index = unsafe{(**first_block).block_index};
+            let next_block_index  = unsafe{next.as_ref().block_index};
 
             if first_block_index < next_block_index {
                 *first_block = next.as_ptr();
@@ -175,7 +177,7 @@ impl<T> BlockCtrl<T>{
 
             unsafe{
                 // take and drop
-                triomphe::Arc::from_raw(next.as_ptr());
+                Arc::from_raw(next);
             }
         }
     }
@@ -225,9 +227,12 @@ impl<T> BlockCtrl<T>{
     }
 }
 
-impl<T> Drop for BlockCtrl<T>{
-    fn drop(&mut self) {
-        self.do_retire();
+impl<T> DroppableArc for BlockCtrl<T>{
+    // Do block retire before drop, since Drop::drop take unique ownership.
+    // And we need to take tail lock BEFORE that.
+    fn before_drop(ptr: NonNull<Self>){
+        let this = unsafe{ ptr.as_ref() };
+        this.do_retire();
     }
 }
 
@@ -237,7 +242,7 @@ mod tests{
 
     #[test]
     fn regression_heap_corruption(){
-        let meta = triomphe::Arc::new(QueueMeta::default());
+        let meta = Arc::new(QueueMeta::<usize>::default());
         let _ = BlockCtrl::<usize>::new(0 , meta);
     }
 }
