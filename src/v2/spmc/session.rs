@@ -19,7 +19,10 @@ impl<T, Reader: BorrowMut<LendingReader<T>>> LendingReaderSession<T, Reader>{
         if let Err(last_block) = try_start_session(&reader.block_ctrl, &reader.meta){
             std::hint::cold_path();
             skipped = {
-                let full_blocks_skipped = last_block.block_index - (reader.block_ctrl.block_index+1);
+                // let full_blocks_skipped = last_block.block_index - (reader.block_ctrl.block_index+1);
+                let full_blocks_skipped = reader.block_ctrl.block_index.inc()
+                    .forward_distance_to(last_block.block_index);
+
                 // We can skip only full-len blocks, otherwise there would be no blocks ahead.
                 (full_blocks_skipped * BLOCK_SIZE) + (BLOCK_SIZE - reader.index)
             };
@@ -116,7 +119,10 @@ impl<T, Reader: BorrowMut<LendingReader<T>>> LendingIterator for LendingReaderSe
                     let mut skipped_blocks = 0;
                     if let Err(last_block) = try_start_session(&next_block, &reader.meta){
                         next_block = last_block;
-                        skipped_blocks = next_block.block_index - (reader.block_ctrl.block_index+1);
+
+                        //next_block.block_index - (reader.block_ctrl.block_index+1);
+                        skipped_blocks = reader.block_ctrl.block_index.inc()
+                            .forward_distance_to(next_block.block_index);
                     }
 
                     // We can now release read session in current block.

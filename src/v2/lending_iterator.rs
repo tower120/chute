@@ -1,3 +1,7 @@
+/// Number of messages that was skipped.
+///
+/// Note, that if number of skipped messages will be > usize::MAX/2,
+/// the exact number will be wrong.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct LaggedErr(pub usize);
 

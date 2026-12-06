@@ -64,7 +64,7 @@ fn test_truncate(){
     }
     assert_eq!(q.queue_len(), 4);
 
-    q.truncate(2);
+    q.set_bound(2*BLOCK_SIZE);
     assert_eq!(q.queue_len(), 1);
 
     let mut rs = r.into_session();
@@ -86,7 +86,7 @@ fn test_truncate_in_session(){
         q.push(i);
     }
 
-    q.truncate(1);
+    q.set_bound(1*BLOCK_SIZE);
 
     for i in BLOCK_SIZE*0..BLOCK_SIZE*1{
         let v = rs.next().unwrap().unwrap();
@@ -120,7 +120,7 @@ fn test_truncate_in_session2(){
     assert_eq!(q.queue_len(), 5);
     assert_eq!(q.allocated_blocks(), 5);
 
-    q.truncate(2);
+    q.set_bound(2*BLOCK_SIZE);
 
     assert_eq!(q.queue_len(), 2);
     assert_eq!(q.allocated_blocks(), 5);

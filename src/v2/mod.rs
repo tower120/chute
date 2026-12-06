@@ -41,6 +41,7 @@
 
 mod arc;
 mod block;
+mod circular_usize;
 // mod unique_ptr;
 
 mod lending_iterator;
@@ -56,6 +57,8 @@ pub(crate) struct QueueMeta<T>{
     // These actually triumph::Arc 's WITHOUT +1 counter
     // Ala weak references - that GUARANTEED to be alive.
     pub last_block : spin::RwLock<*mut BlockCtrl<T>>,
+
+    /// We need it only for truncate, and queue size.
     pub first_block: spin::Mutex<*mut BlockCtrl<T>>,
 
     /// For diagnostic purposes. All accesses are Relaxed.
@@ -82,6 +85,24 @@ impl<T> QueueMeta<T>{
     } */
 }
 
+/// Update first_block with `candidate`, if it's block_index higher.
+///
+/// We check for order, since readers
+/// may acquire lock out-of-order, if they queue-up for a lock.
+/// Non-retired blocks have valid "circular range".
+#[inline]
+pub(crate) fn update_first_block<T>(
+    first_block: &mut *mut BlockCtrl<T>,
+    candidate: NonNull<BlockCtrl<T>>
+){
+    let first_block_index = unsafe{(**first_block).block_index};
+    let next_block_index  = unsafe{candidate.as_ref().block_index};
+    if first_block_index.precedes(next_block_index){
+        // This is LIKELY
+        *first_block = candidate.as_ptr();
+    }
+}
+
 /// "Weak ptr" - means Arc stored in ptr - does not have it's strong counter +1.
 #[inline]
 pub(crate) unsafe fn arc_from_weak_ptr<T: DroppableArc>(ptr: *mut T) -> Arc<T> {
@@ -97,5 +118,4 @@ pub(crate) unsafe fn arc_from_weak_ptr<T: DroppableArc>(ptr: *mut T) -> Arc<T> {
 pub(crate) fn arc_into_weak_ptr<T: DroppableArc>(arc: Arc<T>) -> *mut T{
     debug_assert!(!Arc::is_unique(&arc));
     Arc::as_non_null(&arc).as_ptr()
-    // arc.as_non_null().as_ptr().cast_mut()
 }

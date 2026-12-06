@@ -1,16 +1,19 @@
 use crate::v2::{
     arc::Arc,
-    arc_from_weak_ptr, arc_into_weak_ptr,
+    arc_from_weak_ptr,
     block::{BlockCtrl, BlockData, BLOCK_SIZE},
+    circular_usize::CircularUsize,
     spmc::{LendingReaderSession, LendingReaderSessionGuard},
-    QueueMeta,
+    update_first_block, QueueMeta,
 };
 use std::{
-    cmp,
     mem::MaybeUninit,
+    ops::DerefMut,
     ptr::{null_mut, NonNull},
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+pub const MAX_BLOCKS_BOUND: usize = usize::MAX / 4;
 
 pub struct Queue<T>{
     meta: Arc<QueueMeta<T>>,
@@ -22,7 +25,7 @@ pub struct Queue<T>{
     last_block_data: NonNull<BlockData<T>>,
 
     /// In blocks.
-    truncate_distance: usize
+    truncate_distance: usize,
 }
 
 unsafe impl<T: Send> Send for Queue<T>{}
@@ -41,7 +44,7 @@ impl<T> Queue<T> {
             first_block: spin::Mutex::new(null_mut()),
             allocated_blocks: AtomicUsize::new(0),
         });
-        let block = BlockCtrl::new(0, meta.clone());
+        let block = BlockCtrl::new(CircularUsize::default(), meta.clone());
         *meta.first_block.lock() = Arc::as_non_null(&block).as_ptr();
         *meta.last_block.write() = Arc::as_non_null(&block).as_ptr();
 
@@ -53,13 +56,14 @@ impl<T> Queue<T> {
             meta,
             last_block: block,
             last_block_data,
-            truncate_distance: usize::MAX
+            truncate_distance: MAX_BLOCKS_BOUND,
         }
     }
 
     /// Set queue "soft" bound in messages. Also truncate to it's bound now, if necessary.
     ///
-    /// Bound quantized to block size. And always at least 2 blocks (head+1).
+    /// Bound quantized to block size. And always at least 2 blocks (head+1), and
+    /// not more then MAX_BOUND.
     ///
     /// When the queue become longer then that bound - blocks that further then
     /// target distance - will be marked as "truncated". That check and execution
@@ -79,24 +83,12 @@ impl<T> Queue<T> {
     /// Truncate operation is O(N) - where N is the number of truncated blocks (not readers).
     /// It is also non-blocking - all readers can read in process without delays.
     pub fn set_bound(&mut self, distance: usize) {
-        let distance_in_blocks = cmp::max(2, distance.div_ceil(BLOCK_SIZE));
+        let distance_in_blocks = distance
+            .div_ceil(BLOCK_SIZE)
+            .clamp(2, MAX_BLOCKS_BOUND);
         self.truncate_distance = distance_in_blocks;
-        self.try_truncate();
-    }
 
-    #[inline]
-    fn try_truncate(&mut self){
-        // We have assumption that most of the time we don't have to truncate.
-        // So we don't take Arc initially.
-        let first_block_index = {
-            let ptr = self.meta.first_block.lock();
-                    unsafe{(**ptr).block_index}
-        };
-        let last_block_index = self.last_block.block_index;
-        if (last_block_index - first_block_index) >= self.truncate_distance {
-            std::hint::cold_path();
-            self.truncate(self.truncate_distance);
-        }
+        while self.try_truncate_first(self.last_block.block_index){}
     }
 
     /// Currently alive blocks count.
@@ -114,83 +106,49 @@ impl<T> Queue<T> {
         loop{
             let last  = self.meta.last_block.read();
             if let Some(first) = self.meta.first_block.try_lock(){
-                let n = unsafe{
-                    1 + (**last).block_index - (**first).block_index
-                };
-                return n;
+                let first_block_index = unsafe{(**first).block_index};
+                let last_block_index  = unsafe{(**last).block_index};
+                return first_block_index.forward_distance_to(last_block_index) + 1;
             }
             std::thread::yield_now();
         }
     }
 
-    /// Truncate all blocks that further then `n` blocks from head including
-    /// (latest block).
-    ///
-    /// 1. Readers that try to start session in truncated blocks - will be moved to latest block.
-    /// 2. Readers that have active session in truncated blocks - will read it's
-    ///    block to the end (unless end session). After it read it's block it will
-    ///    try to start a session in an next one - then see 1.
-    /// 3. As soon as truncated block end all it's sessions, its data will be free.
-    ///    It will be freed immediately - if there are no active sessions.
-    ///
-    /// O(N) - where N is number of truncated blocks (not readers).
-    ///
-    /// Non-blocking - all readers can read in process without delays.
-    pub(crate) fn truncate(&mut self, keep_last_n: usize){
-        let last_block_index = self.last_block.block_index;
-        let truncate_to = 1 + last_block_index - keep_last_n;
+    #[inline]
+    fn try_truncate_first(&mut self, last_block_index: CircularUsize) -> bool {
+        let mut first_block_ptr = self.meta.first_block.lock();
+        let first_block_index = unsafe{(**first_block_ptr).block_index};
 
-        // for mpmc - We need separate truncate lock.
-
-        let mut block = {
-            let first_block_lock = self.meta.first_block.lock();
-            unsafe{ arc_from_weak_ptr(*first_block_lock) }
-        };
-
-        while block.block_index < truncate_to {
-            // We take next_block without session - because we're the only one who can
-            // call retire() (except block destructors) - and block destructor can not be called -
-            // since we're holding Arc to it.
-            let next_block = block.next_block(Ordering::Acquire);
-
-            // Relaxed - because we have single writer.
-            let next_block = match /* block.next_block(Ordering::Relaxed) */next_block {
-                Some(block) => block,
-                None => /* NEVER retire last block */ break,
-            };
-
-            block.retire();
-            block = next_block;
+        // We can rely on that distance, since we keep first and last block
+        // pointers updated (circular distance valid).
+        if first_block_index.forward_distance_to(last_block_index) < self.truncate_distance{
+            return false;
         }
 
-        // Tail may be not moved automatically right now - if there are active sessions in blocks.
-        // But we want (and can) to move tail immediately.
-        {
-            if !Arc::is_unique(&block){
-                let mut first_block_lock = self.meta.first_block.lock();
+        std::hint::cold_path();
 
-                debug_assert!(
-                    // No reader can dispose block and move "tail", further then block
-                    unsafe{(**first_block_lock).block_index} <= block.block_index
-                );
+        let first_block = unsafe{ arc_from_weak_ptr(*first_block_ptr) };
 
-                *first_block_lock = arc_into_weak_ptr(block);
-            } else {
-                // If block is unique - means no-one pointing to it, but we.
-                // Hence - first_block already somewhere ahead, or pointing to it.
-                debug_assert!(
-                    unsafe{
-                        (**self.meta.first_block.lock()).block_index >= block.block_index
-                    }
-                );
-            }
-        }
+        let next_block = first_block.next.load(Ordering::Acquire);
+        // There MUST be next block, otherwise - this is head, and we already checked for that.
+        debug_assert!(!next_block.is_null());
+        let next_block = unsafe{ NonNull::new_unchecked(next_block) };
+
+        update_first_block(first_block_ptr.deref_mut(), next_block);
+
+        // Drop lock first
+        drop(first_block_ptr);
+
+        // This can be heavy - since we potentially free data block.
+        first_block.retire();
+
+        true
     }
 
     #[cold]
     #[inline(never)]
     fn insert_block(&mut self) {
-        let new_block_index = self.last_block.block_index + 1;
+        let new_block_index = self.last_block.block_index.inc();
 
         // 1. Make new block
         let new_block = BlockCtrl::new(new_block_index, self.meta.clone());
@@ -212,7 +170,7 @@ impl<T> Queue<T> {
         self.last_block = new_block;
 
         // 5. Try truncate queue, if necessary
-        self.try_truncate();
+        self.try_truncate_first(new_block_index);
     }
 
     #[inline]

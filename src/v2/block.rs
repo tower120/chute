@@ -1,16 +1,18 @@
+use spin::MutexGuard;
 use crate::{
     block::CacheLineAlign,
     v2::{
         arc::{Arc, DroppableArc},
         arc_from_weak_ptr,
-        // unique_ptr::UniquePtr,
-        QueueMeta,
+        circular_usize::CircularUsize,
+        update_first_block, QueueMeta,
     },
 };
 use std::{
     cell::UnsafeCell,
     cmp,
     mem::{self, MaybeUninit},
+    ops::DerefMut,
     ptr::{self, null_mut, NonNull},
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
@@ -67,7 +69,7 @@ impl<T> Drop for BlockData<T>{
 
 pub struct BlockCtrl<T>{
     /// IMMUTABLE
-    pub block_index: usize,
+    pub block_index: CircularUsize,
 
     // Always relaxed access - we need atomic just for atomic swap.
     // Atomic Option<UniquePtr>
@@ -88,10 +90,12 @@ pub struct BlockCtrl<T>{
     sessions_in_flight: AtomicUsize,
 }
 
+type BlockPtrLock<'a, T> = MutexGuard<'a, *mut BlockCtrl<T>>;
+
 impl<T> BlockCtrl<T>{
     // Return Arc, because of drop logic inside before_drop()
     #[must_use]
-    pub fn new(block_index: usize, queue_meta: Arc<QueueMeta<T>>)
+    pub fn new(block_index: CircularUsize, queue_meta: Arc<QueueMeta<T>>)
         -> /* UniquePtr<BlockCtrl<T>> */ Arc<Self>
     {
         let mut data = Box::new_uninit();
@@ -130,7 +134,7 @@ impl<T> BlockCtrl<T>{
     } */
 
     #[inline]
-    pub fn next_block(&self, ordering: Ordering) -> Option<Arc<BlockCtrl<T>>>{
+    pub fn next_block(&self, ordering: Ordering) -> Option<Arc<BlockCtrl<T>>> {
         let ptr = self.next.load(ordering);
         if ptr.is_null(){
             return None;
@@ -149,30 +153,32 @@ impl<T> BlockCtrl<T>{
         }
     }
 
-    fn drop_next(&self){
+    #[inline]
+    fn drop_next_arc(&self, first_block: Option<BlockPtrLock<T>>){
         // drop next (this may chain drop with recursive calls).
         // TODO: We probably should manually unroll drop chain in order to prevent
         //       potential stack-overflow due to recursive calls.
         //       This can only happens in drop, since in "truncate"/retire call -
         //       we keep next alive, to move forward.
 
-        // We must take lock BEFORE resetting next - otherwise truncate can see next as null.
-        let mut first_block = self.queue_meta.first_block.lock();
-
         // Relaxed - because no one will read `next` from this point but drop_next().
         let next = self.next.swap(null_mut(), Ordering::Relaxed);
         if let Some(next) = NonNull::new(next) {
-            // Tail can be already ahead (moved by retire)
 
-            let first_block_index = unsafe{(**first_block).block_index};
-            let next_block_index  = unsafe{next.as_ref().block_index};
+            // Should be compile-time match
+            if let Some(mut first_block) = first_block {
+                // TODO: Relaxed is good enough here?
+                let retired = self.sessions_in_flight.load(Ordering::Acquire) >= RETIRE_BIAS;
 
-            if first_block_index < next_block_index {
-                *first_block = next.as_ptr();
+                // Do not move "first_block" in retired block - it is moved by truncate().
+                if !retired{
+                    // This is LIKELY
+                    update_first_block(first_block.deref_mut(), next);
+                }
+
+                // Drop lock BEFORE dropping next Arc.
+                drop(first_block);
             }
-
-            // Drop lock BEFORE dropping next Arc.
-            drop(first_block);
 
             unsafe{
                 // take and drop
@@ -181,19 +187,27 @@ impl<T> BlockCtrl<T>{
         }
     }
 
-    fn do_retire(&self){
+    fn do_retire<const UPDATE_FIRST_BLOCK: bool>(&self){
         self.dispose_data();
-        self.drop_next();
+
+        let first_block = if UPDATE_FIRST_BLOCK {
+            Some(self.queue_meta.first_block.lock())
+        } else {
+            None
+        };
+        self.drop_next_arc(first_block);
     }
 
     /// SAFETY (logical contract): only one retire call per block.
+    ///
+    /// Will NOT update first block.
     pub fn retire(&self) {
         // This could be Ordering::Release + fence(Acquire), but this
         // happens very rare - so leave more predictable AcqRel here.
         let prev = self.sessions_in_flight.fetch_add(RETIRE_BIAS, Ordering::AcqRel);
         debug_assert!(prev < RETIRE_BIAS, "retire() called more than once!");
         if prev == 0 {
-            self.do_retire();
+            self.do_retire::<false>();
         }
     }
 
@@ -219,7 +233,7 @@ impl<T> BlockCtrl<T>{
             // This way we can use fetch_sub(Ordering::Release) instead of
             // fetch_sub(Ordering::AcqRel)
             std::sync::atomic::fence(Ordering::Acquire);
-            self.do_retire();
+            self.do_retire::<true>();
         } else{
             // someone else will dispose - there is still sessions in flight.
         }
@@ -231,7 +245,7 @@ impl<T> DroppableArc for BlockCtrl<T>{
     // And we need to take tail lock BEFORE that.
     fn before_drop(ptr: NonNull<Self>){
         let this = unsafe{ ptr.as_ref() };
-        this.do_retire();
+        this.do_retire::<true>();
     }
 }
 
@@ -242,6 +256,6 @@ mod tests{
     #[test]
     fn regression_heap_corruption(){
         let meta = Arc::new(QueueMeta::<usize>::default());
-        let _ = BlockCtrl::<usize>::new(0 , meta);
+        let _ = BlockCtrl::<usize>::new(CircularUsize::default() , meta);
     }
 }
