@@ -11,7 +11,7 @@ keywords   = ["lockfree", "mpmc", "spmc", "broadcast", "queue"]
 
 [dependencies]
 branch_hints = "0.4"
-spin = "0.12"
+spin = {version = "0.12", features = ["std"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

@@ -42,15 +42,20 @@
 mod arc;
 mod block;
 mod circular_usize;
+
 // mod unique_ptr;
+
+mod reader;
+pub use reader::*;
 
 mod lending_iterator;
 pub use lending_iterator::*;
 
 pub mod spmc;
+pub mod mpmc;
 
-use std::{ptr::NonNull, sync::atomic::AtomicUsize};
-use crate::v2::{arc::{Arc, DroppableArc}, block::BlockCtrl};
+use std::{ops::DerefMut, ptr::{NonNull, null_mut}, sync::atomic::{AtomicUsize, Ordering}};
+use crate::v2::{arc::{Arc, DroppableArc}, block::BlockCtrl, circular_usize::CircularUsize};
 
 #[derive(Default)]
 pub(crate) struct QueueMeta<T>{
@@ -63,26 +68,80 @@ pub(crate) struct QueueMeta<T>{
 
     /// For diagnostic purposes. All accesses are Relaxed.
     pub allocated_blocks: AtomicUsize,
+
+    /// Spin with yield for mpmc block insert.
+    /// Yield - since operation is potentially somewhat heavy.
+    pub mpmc_insert_block_lock: spin::mutex::Mutex<(), spin::relax::Yield>,
 }
 impl<T> DroppableArc for QueueMeta<T>{}
 
 impl<T> QueueMeta<T>{
-    /* #[inline]
-    pub fn load_last_block(&self) -> triomphe::Arc<BlockCtrl<T>> {
-        let ptr = self.last_block.read();
-        let arc = unsafe{ triomphe::Arc::from_raw(*ptr) };
-        inc_counter(&arc);
-        arc
-    } */
-
-    /* /// Update first_block with `candidate`, if it's block_index higher.
     #[inline]
-    pub fn update_first_block(&self, candidate: *const BlockCtrl<T>) {
-        let mut first_block = self.first_block.lock();
-        if unsafe{(**first_block).block_index} < unsafe{(*candidate).block_index}{
-            *first_block = candidate.cast_mut();
+    pub fn new() -> Self{
+        QueueMeta {
+            last_block: spin::RwLock::new(null_mut()),
+            first_block: spin::Mutex::new(null_mut()),
+            allocated_blocks: AtomicUsize::new(0),
+            mpmc_insert_block_lock: spin::mutex::Mutex::new(()),
         }
-    } */
+    }
+
+    #[inline]
+    fn try_truncate_first(&self, last_block_index: CircularUsize, truncate_distance: usize) -> bool {
+        let mut first_block_ptr = self.first_block.lock();
+        let first_block_index = unsafe{(**first_block_ptr).block_index};
+
+        // We can rely on that distance, since we keep first and last block
+        // pointers updated (circular distance valid).
+        if first_block_index.forward_distance_to(last_block_index) < truncate_distance{
+            return false;
+        }
+
+        std::hint::cold_path();
+
+        let first_block = unsafe{ arc_from_weak_ptr(*first_block_ptr) };
+
+        let next_block = first_block.next.load(Ordering::Acquire);
+        // There MUST be next block, otherwise - this is head, and we already checked for that.
+        debug_assert!(!next_block.is_null());
+        let next_block = unsafe{ NonNull::new_unchecked(next_block) };
+
+        update_first_block(first_block_ptr.deref_mut(), next_block);
+
+        // Drop lock first
+        drop(first_block_ptr);
+
+        // This can be heavy - since we potentially free data block.
+        first_block.retire();
+
+        true
+    }
+}
+
+/// SAFETY: We should be the only one who change last_block in meta.
+fn insert_block<T>(meta: &Arc<QueueMeta<T>>, truncate_distance: usize) -> Arc<BlockCtrl<T>> {
+    // Take last_block from meta.
+    let last_block = unsafe{ &**meta.last_block.as_mut_ptr() };
+
+    let new_block_index = last_block.block_index.inc();
+
+    // 1. Make new block
+    let new_block = BlockCtrl::new(new_block_index, meta.clone());
+
+    // 2. Connect new block with old
+    last_block.next.store(
+        // Store clone of new_block Arc
+        Arc::into_raw(new_block.clone()).as_ptr(),
+        Ordering::Release
+    );
+
+    // 3. Update meta
+    *meta.last_block.write() = Arc::as_non_null(&new_block).as_ptr();
+
+    // 4. Try truncate queue, if necessary
+    meta.try_truncate_first(new_block_index, truncate_distance);
+
+    new_block
 }
 
 /// Update first_block with `candidate`, if it's block_index higher.

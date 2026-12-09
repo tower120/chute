@@ -40,7 +40,7 @@ pub struct BlockData<T>{
     pub len : CacheLineAlign<AtomicUsize>,
 
     // This is not used in spmc.
-    bit_blocks: [AtomicU64; BLOCK_SIZE/64],
+    pub bit_blocks: [AtomicU64; BLOCK_SIZE/64],
 
     /* pub */ mem : UnsafeCell<[MaybeUninit<T>; BLOCK_SIZE]>,
 }
@@ -236,6 +236,46 @@ impl<T> BlockCtrl<T>{
             self.do_retire::<true>();
         } else{
             // someone else will dispose - there is still sessions in flight.
+        }
+    }
+
+    /// Tries to start session on `block_ctrl`.
+    /// If block session start fails, and block appears retired - take
+    /// last_block from meta under lock and start session on it.
+    ///
+    /// Returns:
+    /// * Ok() - if started on provided `block_ctrl`.
+    /// * Err(last_block_arc) - last_block_arc WITH started session on it,
+    /// if provided `block_ctrl` was retired.
+    #[inline]
+    pub fn try_start_session(self: &BlockCtrl<T>, meta: &QueueMeta<T>)
+        -> Result<(), Arc<BlockCtrl<T>>>
+    {
+        let retired_block = !self.start_session();
+        if retired_block{
+            std::hint::cold_path();
+
+            // Take last block Arc AND start session on it WHILE under lock.
+
+            // 1. Take RW lock
+            let last_block_ptr = meta.last_block.read();
+
+            // 2. Load last block
+            let last_block_arc = unsafe{ arc_from_weak_ptr(*last_block_ptr) };
+
+            // 3. Start session
+            let started = last_block_arc.start_session();
+            if !started{
+                // Head's session must be ALWAYS start-able.
+                unsafe{ std::hint::unreachable_unchecked() }
+            }
+
+            // 4. Drop lock
+            drop(last_block_ptr);
+
+            Err(last_block_arc)
+        } else {
+            Ok(())
         }
     }
 }

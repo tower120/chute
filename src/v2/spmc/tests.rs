@@ -8,7 +8,7 @@ fn test(){
     let mut rs = q.reader().into_session();
 
     assert_eq!(q.allocated_blocks(), 1);
-    assert_eq!(q.queue_len(), 1);
+    assert_eq!(q.queue_blocks_len(), 1);
 
     const COUNT: usize = BLOCK_SIZE*4 + BLOCK_SIZE/2;
     for i in 0..COUNT{
@@ -16,7 +16,7 @@ fn test(){
     }
 
     assert_eq!(q.allocated_blocks(), 5);
-    assert_eq!(q.queue_len(), 5);
+    assert_eq!(q.queue_blocks_len(), 5);
 
     /* while let Some(i) = rs.next(){
         println!("{i}");
@@ -28,7 +28,7 @@ fn test(){
     }
 
     assert_eq!(q.allocated_blocks(), 1);
-    assert_eq!(q.queue_len(), 1);
+    assert_eq!(q.queue_blocks_len(), 1);
 
     assert_eq!(rs.next(), None);
 }
@@ -49,7 +49,7 @@ fn bound_test(){
     }
 
     // queue truncated
-    assert_eq!(q.queue_len(), 2);
+    assert_eq!(q.queue_blocks_len(), 2);
     // But blocks still held by read sessions.
     assert_eq!(q.allocated_blocks(), 4);
 }
@@ -62,10 +62,10 @@ fn test_truncate(){
     for i in 0..BLOCK_SIZE*4{
         q.push(i);
     }
-    assert_eq!(q.queue_len(), 4);
+    assert_eq!(q.queue_blocks_len(), 4);
 
     q.set_bound(2*BLOCK_SIZE);
-    assert_eq!(q.queue_len(), 1);
+    assert_eq!(q.queue_blocks_len(), 1);
 
     let mut rs = r.into_session();
     assert_eq!(rs.next(), Some(Err(LaggedErr(3*BLOCK_SIZE))));
@@ -117,12 +117,12 @@ fn test_truncate_in_session2(){
         q.push(i);
     }
 
-    assert_eq!(q.queue_len(), 5);
+    assert_eq!(q.queue_blocks_len(), 5);
     assert_eq!(q.allocated_blocks(), 5);
 
     q.set_bound(2*BLOCK_SIZE);
 
-    assert_eq!(q.queue_len(), 2);
+    assert_eq!(q.queue_blocks_len(), 2);
     assert_eq!(q.allocated_blocks(), 5);
 }
 
